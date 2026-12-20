@@ -28,6 +28,7 @@
     <ProjectReference Include="..\..\03_Infrastructure\Data.Persistence\ThatsMyQuant.Infrastructure.csproj" />
     <ProjectReference Include="..\..\01_Services\Listener.Api\Listener.Api.csproj" />
     <ProjectReference Include="..\..\01_Services\Execution.Worker\Execution.Worker.csproj" />
+    <ProjectReference Include="..\..\01_Services\QuantEngine.Worker\ThatsMyQuant.Bot.csproj" />
   </ItemGroup>
 
   <ItemGroup>

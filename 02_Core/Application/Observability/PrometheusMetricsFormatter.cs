@@ -47,6 +47,7 @@ public static class PrometheusMetricsFormatter
         AppendGauge(builder, "tmq_entry_slippage_abs_bps_average", "Average absolute entry slippage in basis points (1bp = 0.01%)", labels, snapshot.AverageAbsEntrySlippagePercent * 100d);
         AppendGauge(builder, "tmq_entry_slippage_abs_bps_last", "Most recent absolute entry slippage in basis points", labels, snapshot.LastAbsEntrySlippagePercent * 100d);
         AppendCounter(builder, "tmq_entry_slippage_breaches_total", "Entry slippage events exceeding the configured alert threshold", labels, snapshot.EntrySlippageBreaches);
+        AppendCounter(builder, "tmq_alerts_dropped_total", "Operator alerts that could not be delivered (alerting unconfigured or send failed)", labels, snapshot.AlertsDroppedTotal);
 
         if (snapshot.InferencePoolTargetSize > 0 || snapshot.InferenceLazyPoolBackgroundFailuresTotal > 0)
         {

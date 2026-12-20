@@ -37,12 +37,15 @@ public sealed class TelegramRealtimeAlerter : IRealtimeAlerter
     private readonly string _chatId;
     private readonly TimeSpan _cooldown;
     private readonly ConcurrentDictionary<string, DateTime> _lastSentUtc = new();
+    private readonly AlertHealth? _health;
 
     public TelegramRealtimeAlerter(
         ILogger<TelegramRealtimeAlerter> logger,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        AlertHealth? health = null)
     {
         _logger = logger;
+        _health = health;
         _botToken = configuration["Telegram:BotToken"] ?? string.Empty;
         _chatId = configuration["Telegram:ChatId"] ?? string.Empty;
         var cooldownSec = int.TryParse(configuration["Alerts:CooldownSeconds"], out var c) && c > 0 ? c : 300;
@@ -54,6 +57,7 @@ public sealed class TelegramRealtimeAlerter : IRealtimeAlerter
         if (string.IsNullOrWhiteSpace(_botToken) || string.IsNullOrWhiteSpace(_chatId))
         {
             _logger.LogDebug("Realtime alert skipped (no Telegram creds): {Key} {Severity} {Title}", key, severity, title);
+            _health?.RecordDropped();
             return;
         }
 
@@ -100,6 +104,7 @@ public sealed class TelegramRealtimeAlerter : IRealtimeAlerter
             {
                 var err = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 _logger.LogWarning("Realtime Telegram alert send failed: {Status} {Err}", resp.StatusCode, err);
+                _health?.RecordDropped();
                 // 429 → respect Retry-After by extending lastSend so next call waits longer.
                 if ((int)resp.StatusCode == 429)
                 {
@@ -114,6 +119,7 @@ public sealed class TelegramRealtimeAlerter : IRealtimeAlerter
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Realtime alert send threw.");
+            _health?.RecordDropped();
         }
         finally
         {
