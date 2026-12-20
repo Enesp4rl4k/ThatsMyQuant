@@ -36,12 +36,15 @@ public sealed class WorkerHeartbeatConsoleHostedService : BackgroundService
     private readonly string? _telegramChatId;
     private DateTime? _lastDroughtAlertUtc;
     private readonly string _droughtStatePath;
+    private readonly AlertHealth _alertHealth;
 
     public WorkerHeartbeatConsoleHostedService(
         ILogger<WorkerHeartbeatConsoleHostedService> logger,
-        IConfiguration cfg)
+        IConfiguration cfg,
+        AlertHealth? alertHealth = null)
     {
         _logger = logger;
+        _alertHealth = alertHealth ?? AlertHealth.FromConfiguration(cfg);
         _stateDir = Environment.ExpandEnvironmentVariables(
             cfg["StateDirectory"]
                 ?? Path.Combine(
@@ -183,8 +186,17 @@ public sealed class WorkerHeartbeatConsoleHostedService : BackgroundService
 
             var prefix = boot ? "[HB BOOT]" : "[HB]";
             _logger.LogInformation(
-                "{Prefix} up={Up} mem={Mem}MB | {Port} | scans: fund={Fund} pairsL={PL} pairsS={PS} | lastClose={LC} | nextSettle={NS}",
-                prefix, uptime, memMb, portStr, fundLongAge, pairsLongAge, pairsShortAge, lastCloseAge, nextSettle);
+                "{Prefix} up={Up} mem={Mem}MB | {Port} | scans: fund={Fund} pairsL={PL} pairsS={PS} | lastClose={LC} | nextSettle={NS} | {Alerts}",
+                prefix, uptime, memMb, portStr, fundLongAge, pairsLongAge, pairsShortAge, lastCloseAge, nextSettle,
+                _alertHealth.FormatHeartbeat());
+
+            if (boot && !_alertHealth.Configured)
+            {
+                _logger.LogWarning(
+                    "[HB BOOT] ALERTS ARE OFF ({Reason}): no Telegram alert (kill-switch, restart, drought) will reach the operator. " +
+                    "Run Set-TelegramSettings.ps1 and restart the worker.",
+                    _alertHealth.ReasonIfOff);
+            }
 
             // --- drought alarm: open=0 AND lastClose >= 48h triggers Telegram (24h cooldown) ---
             if (!boot && open == 0 && lastExitUtc.HasValue)
@@ -224,6 +236,7 @@ public sealed class WorkerHeartbeatConsoleHostedService : BackgroundService
             if (string.IsNullOrEmpty(_telegramBotToken) || string.IsNullOrEmpty(_telegramChatId))
             {
                 _logger.LogInformation("[HB DROUGHT] Telegram not configured — alert skipped (logged only).");
+                _alertHealth.RecordDropped();
                 return;
             }
             var msg =

@@ -30,7 +30,8 @@ public sealed record OperationalTelemetrySnapshot(
     long EntrySlippageSamples,
     double AverageAbsEntrySlippagePercent,
     double LastAbsEntrySlippagePercent,
-    long EntrySlippageBreaches);
+    long EntrySlippageBreaches,
+    long AlertsDroppedTotal = 0);
 
 public sealed class OperationalTelemetry : IDisposable
 {
@@ -50,6 +51,7 @@ public sealed class OperationalTelemetry : IDisposable
     private readonly Counter<long> _executionSyncReplayRunsCounter;
     private readonly Counter<long> _executionSyncReplayDriftCounter;
     private readonly Counter<long> _venueHttpFailuresCounter;
+    private readonly Counter<long> _alertsDroppedCounter;
 
     private long _signalsQueued;
     private long _signalsRejected;
@@ -69,6 +71,7 @@ public sealed class OperationalTelemetry : IDisposable
     private long _inferenceLazyPoolBackgroundFailures;
     private long _executionSignalQueuePendingApprox;
     private long _venueHttpFailures;
+    private long _alertsDropped;
     private long _latencySamples;
     private double _totalExecutionLatencyMs;
     private double _lastExecutionLatencyMs;
@@ -97,6 +100,7 @@ public sealed class OperationalTelemetry : IDisposable
         _executionSyncReplayRunsCounter = _meter.CreateCounter<long>("execution.sync.replay.runs");
         _executionSyncReplayDriftCounter = _meter.CreateCounter<long>("execution.sync.replay.drift");
         _venueHttpFailuresCounter = _meter.CreateCounter<long>("venue.http.errors");
+        _alertsDroppedCounter = _meter.CreateCounter<long>("alerts.dropped");
         _lastUpdatedTicks = DateTime.UtcNow.Ticks;
     }
 
@@ -265,6 +269,16 @@ public sealed class OperationalTelemetry : IDisposable
         Touch();
     }
 
+    /// <summary>
+    /// An operator alert that could not be delivered (alerting not configured, or the send failed).
+    /// </summary>
+    public void RecordAlertDropped()
+    {
+        Interlocked.Increment(ref _alertsDropped);
+        _alertsDroppedCounter.Add(1);
+        Touch();
+    }
+
     public OperationalTelemetrySnapshot GetSnapshot()
     {
         var latencySamples = Interlocked.Read(ref _latencySamples);
@@ -304,7 +318,8 @@ public sealed class OperationalTelemetry : IDisposable
             Interlocked.Read(ref _slippageSamples),
             avgSlip,
             lastSlip,
-            Interlocked.Read(ref _slippageBreaches));
+            Interlocked.Read(ref _slippageBreaches),
+            Interlocked.Read(ref _alertsDropped));
     }
 
     public void Dispose() => _meter.Dispose();

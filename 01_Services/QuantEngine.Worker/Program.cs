@@ -22,6 +22,25 @@ using ThatsMyQuant.Infrastructure;
 using ThatsMyQuant.Infrastructure.Services.Validators;
 using ThatsMyQuant.Application.Observability;
 
+// Single-instance guard — MUST stay the first thing that runs: before any port is bound and
+// before any exchange service is registered. A second launch (boot launcher racing the
+// watchdog) exits with SingleInstanceGuard.ExitCodeAlreadyRunning instead of crashing on the
+// management port. See docs/SINGLE_INSTANCE_GUARD.md.
+var singleInstanceName = SingleInstanceGuard.BuildName(Environment.GetEnvironmentVariable("TMQ_MODE") ?? "live");
+using var singleInstance = SingleInstanceGuard.TryAcquire(singleInstanceName);
+if (!singleInstance.Acquired)
+{
+    Console.Error.WriteLine(
+        $"[SINGLE-INSTANCE] Another ThatsMyQuant.Bot instance already holds '{singleInstanceName}' - " +
+        $"exiting with code {SingleInstanceGuard.ExitCodeAlreadyRunning} (not a crash; the running instance is untouched).");
+    Environment.Exit(SingleInstanceGuard.ExitCodeAlreadyRunning);
+}
+if (singleInstance.Failure is not null)
+{
+    Console.Error.WriteLine(
+        $"[SINGLE-INSTANCE] WARNING: guard could not be created ({singleInstance.Failure}); continuing WITHOUT single-instance protection.");
+}
+
 PerformanceBootstrapper.OptimizeForHft();
 
 var builder = Host.CreateApplicationBuilder(args);
@@ -118,7 +137,12 @@ builder.Services.AddSerilog();
 builder.Services.AddThatsMyQuantInfrastructure();
 builder.Services.AddThatsMyQuantApplication();
 builder.Services.AddSingleton(new ServiceRuntimeState("QuantEngine.Worker"));
-builder.Services.AddSingleton(new OperationalTelemetry("QuantEngine.Worker"));
+var operationalTelemetry = new OperationalTelemetry("QuantEngine.Worker");
+builder.Services.AddSingleton(operationalTelemetry);
+// Alert delivery health (presence of Telegram settings + dropped-alert counter); shown in the
+// startup line and every [HB] line, and exported as tmq_alerts_dropped_total.
+var alertHealth = AlertHealth.FromConfiguration(builder.Configuration, operationalTelemetry);
+builder.Services.AddSingleton(alertHealth);
 
 // --- INFRASTRUCTURE ADAPTERS ---
 builder.Services.AddSingleton<BorsaMarketDataService>();
@@ -215,7 +239,7 @@ var credentialSource = StartupSafetyPolicy.ResolveCredentialSource(hasOkxCredent
 var executionSyncEnabled = isOkxMode && hasOkxCredentials;
 
 Log.Information(
-    "QuantEngine.Worker startup: ExchangeMode={ExchangeMode} | OKX_Creds={HasOkxCreds} (Demo={OkxDemo}) | Binance_Creds={HasBinanceCreds} (BaseUrl={BinanceBaseUrl}) | LiveOverride={AllowLiveTrading} | CredentialSource={CredentialSource} | ExecutionSync={ExecutionSyncEnabled}",
+    "QuantEngine.Worker startup: ExchangeMode={ExchangeMode} | OKX_Creds={HasOkxCreds} (Demo={OkxDemo}) | Binance_Creds={HasBinanceCreds} (BaseUrl={BinanceBaseUrl}) | LiveOverride={AllowLiveTrading} | CredentialSource={CredentialSource} | ExecutionSync={ExecutionSyncEnabled} | {AlertsStatus}",
     selectedExchangeMode,
     hasOkxCredentials,
     isOkxDemo,
@@ -223,7 +247,8 @@ Log.Information(
     binanceBaseUrl,
     allowLiveTrading,
     credentialSource,
-    executionSyncEnabled);
+    executionSyncEnabled,
+    alertHealth.Describe());
 
 // Paper mode uses PaperTradingService internally — the exchange is only consulted
 // for market data and an optional balance probe. Missing credentials degrade those
