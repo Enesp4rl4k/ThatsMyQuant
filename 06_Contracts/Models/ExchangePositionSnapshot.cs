@@ -27,4 +27,10 @@ public sealed record ClosedPositionSnapshot(
     DateTime CloseTimeUtc,
     decimal RealizedPnl,
     decimal FeePaid,
-    string? StrategyTag = null);
+    string? StrategyTag = null,
+    // [2026-12-21 mirror-dedupe] OKX positions-history identity + cash-flow fields.
+    // PosId (posId) identifies the position record across its updates; FundingFee is the
+    // accumulated fundingFee (negative = paid, positive = received — same sign convention as
+    // Trade.NetFunding). Optional so existing constructors/fakes keep compiling.
+    string? PosId = null,
+    decimal FundingFee = 0m);

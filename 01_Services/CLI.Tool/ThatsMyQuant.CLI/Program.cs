@@ -11,6 +11,11 @@ using ThatsMyQuant.Contracts.Options;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
 
+// One-off maintenance command, handled BEFORE the host/DB bootstrap below so it never runs
+// schema compatibility steps against the target file: dry-run by default, --apply to change.
+if (args.Length > 0 && args[0].Equals("dedupe-trades", StringComparison.OrdinalIgnoreCase))
+    Environment.Exit(ThatsMyQuant.Infrastructure.Services.TradeMirrorDeduper.RunCli(args, Console.Out));
+
 var builder = Host.CreateApplicationBuilder(args);
 // Load Worker's appsettings.Paper.json so OKX:IsDemoMode + ConnectionStrings carry over.
 // Credentials come from env vars (OKX__ApiKey etc.) injected by Run-HarvestFees.ps1.

@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using ThatsMyQuant.Application.Strategy.EdgeLab;
 using ThatsMyQuant.Contracts.Models;
 using ThatsMyQuant.Infrastructure.Persistence;
+using ThatsMyQuant.Infrastructure.Services;
 
 namespace ThatsMyQuant.Bot;
 
@@ -36,10 +37,11 @@ namespace ThatsMyQuant.Bot;
 /// ingesting up to 180d of mixed history and demoting live strategies mid-test. The
 /// cutoff is written once on first boot and is restart-stable.
 ///
-/// IDEMPOTENT: the Trade <see cref="Trade.Id"/> is a deterministic hash of
-/// (strategy, symbol, entry-ticks, exit-ticks, quantity). Re-running — or the 5-min
-/// LIVE_OKX rebuild in <see cref="DbToPortfolioSyncHostedService"/> handing us a freshly
-/// constructed object for the same close — never double-inserts.
+/// IDEMPOTENT: the Trade <see cref="Trade.Id"/> identifies the position RECORD (for OKX
+/// mirrors: symbol + posId + open time; see <see cref="ClosedPositionTradeMapper.MirrorId"/>),
+/// not its values. The 5-min LIVE_OKX rebuild hands us fresh objects for the same record with
+/// updated exit/fees/tag; those UPDATE the existing row in place (2026-12-21 fix — the old
+/// value-based key inserted a new row on every update: 700 rows for 172 real records).
 /// </summary>
 public sealed class ClosedPositionToTradeMirrorHostedService : BackgroundService
 {
@@ -119,34 +121,13 @@ public sealed class ClosedPositionToTradeMirrorHostedService : BackgroundService
 
         if (closed.Count == 0) return;
 
-        var candidates = closed
-            .GroupBy(ClosedPositionTradeMapper.MirrorId)
-            .Select(g => (Id: g.Key, Pos: g.First()))
-            .ToList();
-
-        var ids = candidates.Select(c => c.Id).ToHashSet();
-        var existing = await db.Trades
-            .AsNoTracking()
-            .Where(t => ids.Contains(t.Id))
-            .Select(t => t.Id)
-            .ToListAsync(ct)
-            .ConfigureAwait(false);
-        var existingSet = existing.ToHashSet();
-
-        var toInsert = candidates
-            .Where(c => !existingSet.Contains(c.Id))
-            .Select(c => ClosedPositionTradeMapper.MapToTrade(c.Id, c.Pos))
-            .ToList();
-
-        if (toInsert.Count == 0) return;
-
-        db.Trades.AddRange(toInsert);
-        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        // One row per POSITION RECORD: a record seen again is updated in place, never re-inserted.
+        var result = await ClosedTradeMirrorUpserter.UpsertAsync(db, closed, ct).ConfigureAwait(false);
+        if (result.Inserted == 0 && result.Updated == 0) return;
 
         _logger.LogInformation(
-            "ClosedPositionToTradeMirror: inserted {N} new Trade rows (forward-only since {Cutoff:yyyy-MM-dd}). Strategies: {Strats}",
-            toInsert.Count, _cutoffUtc,
-            string.Join(", ", toInsert.GroupBy(t => t.StrategyTag).Select(g => $"{g.Key}×{g.Count()}")));
+            "ClosedPositionToTradeMirror: inserted {N} new, updated {U} existing Trade rows (forward-only since {Cutoff:yyyy-MM-dd}).",
+            result.Inserted, result.Updated, _cutoffUtc);
     }
 
     /// <summary>Forward-only cutoff: read the persisted value, or write "now" on first boot.
