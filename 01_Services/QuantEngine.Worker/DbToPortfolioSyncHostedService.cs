@@ -242,10 +242,12 @@ public sealed class DbToPortfolioSyncHostedService : BackgroundService
             EntryTime = c.OpenTimeUtc,
             ExitTime = c.CloseTimeUtc,
             RealizedPnL = c.RealizedPnl,
+            NetFunding = c.FundingFee,
+            ExchangePositionId = c.PosId,
             ExitReason = "OKX position closed",
             // OKX positions-history doesn't surface strategy attribution. Tag as "OkxLive"
             // so per-strategy digest can group them separately from paper-only entries.
-            StrategyTag = string.IsNullOrEmpty(c.StrategyTag) ? "OkxLive" : c.StrategyTag,
+            StrategyTag = string.IsNullOrEmpty(c.StrategyTag) ? ThatsMyQuant.Application.Strategy.EdgeLab.ClosedPositionTradeMapper.UnattributedOkxTag : c.StrategyTag,
             RegimeTag = "Live",
             ExecutionMode = OkxMirrorMarker,
             PromotionStage = "Live",

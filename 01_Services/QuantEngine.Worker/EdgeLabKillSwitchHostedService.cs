@@ -98,30 +98,25 @@ public sealed class EdgeLabKillSwitchHostedService : BackgroundService
                         && t.LifecycleStatus == TradeLifecycleStatus.Closed
                         && !string.IsNullOrEmpty(t.StrategyTag))
             .OrderBy(t => t.EntryTime)
-            .Select(t => new
-            {
+            .Select(t => new EdgeLabKillSwitchInput.TradeRow(
+                t.Id,
                 t.StrategyTag,
+                t.Symbol,
                 t.Side,
                 t.EntryPrice,
                 t.ExitPrice,
                 t.Quantity,
                 t.TotalFeesPaid,
                 t.NetFunding,
-                t.EntryTime
-            })
+                t.EntryTime,
+                t.ExitTime,
+                t.ExecutionMode))
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
-        // Per-strategy realized per-cycle returns = (gross - fees + funding) / notional.
-        var byStrategy = rows.GroupBy(r => r.StrategyTag).ToDictionary(g => g.Key,
-            g => g.Select(r =>
-            {
-                var sideMul = r.Side == TradeSide.Buy ? 1m : -1m;
-                var gross = sideMul * (r.ExitPrice - r.EntryPrice) * r.Quantity;
-                var net = gross - r.TotalFeesPaid + r.NetFunding;
-                var notional = r.EntryPrice * r.Quantity;
-                return notional > 0m ? net / notional : 0m;
-            }).ToList());
+        // One cycle per POSITION RECORD (see EdgeLabKillSwitchInput): duplicate venue-mirror
+        // rows of the same position (pre-2026-12 data) count once.
+        var byStrategy = EdgeLabKillSwitchInput.ReturnsByStrategy(rows);
 
         var doc = _state.Read();
         var newStates = new Dictionary<string, EdgeLabKillSwitchState.StrategyState>(StringComparer.OrdinalIgnoreCase);

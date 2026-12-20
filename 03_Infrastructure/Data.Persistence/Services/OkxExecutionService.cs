@@ -2568,20 +2568,31 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                 var closeAvgPx = ParseDecimal(p, "closeAvgPx");
                 var realizedPnl = ParseDecimal(p, "realizedPnl");
                 var fee = ParseDecimal(p, "fee");                 // OKX returns negative for paid fees
+                // [2026-12-21 mirror-dedupe] posId identifies the position record (stable across its
+                // updates); closeTotalPos is the accumulated CLOSED size (openMaxPos is the peak open
+                // size, wrong for partial closes); fundingFee is accumulated funding (neg = paid).
+                var posId = p.TryGetProperty("posId", out var pid) && pid.ValueKind == JsonValueKind.String
+                    ? pid.GetString() : null;
+                var closeTotalPos = ParseDecimal(p, "closeTotalPos");
+                var fundingFee = ParseDecimal(p, "fundingFee");
                 var cTimeMs = p.TryGetProperty("cTime", out var ct) && long.TryParse(ct.GetString(), out var c) ? c : 0L;
                 var uTimeMs = p.TryGetProperty("uTime", out var ut) && long.TryParse(ut.GetString(), out var u) ? u : 0L;
 
                 // Skip degenerate records — anything still open or missing required fields.
-                if (openMaxPos == 0m || openAvgPx <= 0m || closeAvgPx <= 0m || uTimeMs == 0L) continue;
+                // cTime is part of the mirror identity: without it OpenTimeUtc would fall back to
+                // "now" and change on every poll, so such a record cannot be mirrored stably.
+                if (openMaxPos == 0m || openAvgPx <= 0m || closeAvgPx <= 0m || uTimeMs == 0L || cTimeMs == 0L) continue;
 
                 // De-contract qty (positions-history returns contracts for SWAP).
-                decimal qtyBase = openMaxPos;
+                // Quantity = the CLOSED amount when OKX provides it, else the peak open size.
+                var contracts = closeTotalPos > 0m ? closeTotalPos : openMaxPos;
+                decimal qtyBase = contracts;
                 if (IsSwapMode)
                 {
                     try
                     {
                         var spec = await GetContractSpecAsync(instId, cancellationToken).ConfigureAwait(false);
-                        if (spec.CtVal > 0m) qtyBase = openMaxPos * spec.CtVal;
+                        if (spec.CtVal > 0m) qtyBase = contracts * spec.CtVal;
                     }
                     catch { /* keep raw contract qty */ }
                 }
@@ -2597,7 +2608,9 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                     CloseTimeUtc: DateTimeOffset.FromUnixTimeMilliseconds(uTimeMs).UtcDateTime,
                     RealizedPnl: realizedPnl,
                     FeePaid: Math.Abs(fee),
-                    StrategyTag: null));   // OKX doesn't surface strategy attribution; left null
+                    StrategyTag: null,     // OKX doesn't surface strategy attribution; left null
+                    PosId: string.IsNullOrWhiteSpace(posId) ? null : posId,
+                    FundingFee: fundingFee));
             }
             return list;
         }

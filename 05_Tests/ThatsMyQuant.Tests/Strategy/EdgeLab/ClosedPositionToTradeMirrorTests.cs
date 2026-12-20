@@ -54,15 +54,32 @@ public class ClosedPositionToTradeMirrorTests
     }
 
     [Fact]
-    public void MirrorId_Differs_WhenQuantityOrTimeChanges()
+    public void MirrorId_PaperClose_Differs_WhenQuantityOrTimeChanges()
     {
+        // Paper/non-venue closes are immutable once closed → keep the content-addressed key.
+        PaperPosition P() { var p = EdgeLabShortClose(); p.ExecutionMode = "PAPER"; return p; }
+        var baseId = ClosedPositionTradeMapper.MirrorId(P());
+
+        var diffQty = P(); diffQty.Quantity = 101m;
+        var diffExit = P(); diffExit.ExitTime = diffExit.ExitTime!.Value.AddSeconds(1);
+
+        ClosedPositionTradeMapper.MirrorId(diffQty).Should().NotBe(baseId);
+        ClosedPositionTradeMapper.MirrorId(diffExit).Should().NotBe(baseId);
+    }
+
+    [Fact]
+    public void MirrorId_VenueClose_IsStable_WhenQuantityOrExitTimeChange()
+    {
+        // OKX updates the same record in place (exit time, closed size change) → same row.
         var baseId = ClosedPositionTradeMapper.MirrorId(EdgeLabShortClose());
 
         var diffQty = EdgeLabShortClose(); diffQty.Quantity = 101m;
         var diffExit = EdgeLabShortClose(); diffExit.ExitTime = diffExit.ExitTime!.Value.AddSeconds(1);
+        var diffTag = EdgeLabShortClose(); diffTag.StrategyTag = "OkxLive";
 
-        ClosedPositionTradeMapper.MirrorId(diffQty).Should().NotBe(baseId);
-        ClosedPositionTradeMapper.MirrorId(diffExit).Should().NotBe(baseId);
+        ClosedPositionTradeMapper.MirrorId(diffQty).Should().Be(baseId);
+        ClosedPositionTradeMapper.MirrorId(diffExit).Should().Be(baseId);
+        ClosedPositionTradeMapper.MirrorId(diffTag).Should().Be(baseId);
     }
 
     [Fact]

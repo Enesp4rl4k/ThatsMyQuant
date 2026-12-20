@@ -130,6 +130,14 @@ public class PaperPosition
     public decimal LiquidationPrice { get; set; }
     public bool IsLeveragedPaperPosition { get; set; }
     public decimal NetFunding { get; set; }
+
+    /// <summary>
+    /// Exchange-side position record id (OKX positions-history <c>posId</c>) for positions
+    /// mirrored from the venue. Part of the stable Trades mirror identity: it does not change
+    /// when the venue updates the same record. Null on paper/legacy positions.
+    /// </summary>
+    public string? ExchangePositionId { get; set; }
+
     /// <summary>True when entry was filled as a passive maker limit (no spread/slippage, maker fee).</summary>
     public bool IsMakerEntry { get; set; }
 
