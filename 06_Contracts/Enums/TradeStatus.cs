@@ -8,5 +8,7 @@ public enum TradeStatus
     Executed,
     Rejected,
     Failed,
-    DeadLetter
+    DeadLetter,
+    /// <summary>Submitted, but the venue gave no usable answer. Not the same as "not filled".</summary>
+    Unknown
 }

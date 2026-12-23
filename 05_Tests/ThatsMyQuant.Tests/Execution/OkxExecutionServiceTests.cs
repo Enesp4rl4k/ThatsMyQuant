@@ -508,7 +508,7 @@ public class OkxFillTrackingTests
         var trade = await act.Should().NotThrowAsync();
 
         trade.Subject.FilledQuantity.Should().Be(0m);
-        trade.Subject.Status.Should().Be(TradeStatus.Pending);
+        trade.Subject.Status.Should().Be(TradeStatus.Unknown);
     }
 
     // ── Sprint 1 — Track B: ComputePostOnlyLimitPrice ───────────────────────
