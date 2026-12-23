@@ -559,6 +559,11 @@ switch (runMode)
                 System.IO.Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "ThatsMyQuant", "edgelab_live_positions.json")));
+            // Unknown order outcomes: no new risk until settled (persisted across restarts).
+            builder.Services.AddSingleton(new ThatsMyQuant.Application.Strategy.EdgeLab.EdgeLabOrderGuard(
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ThatsMyQuant", "edgelab_pending_orders.json")));
             // Per-strategy timeframe from each signal's metadata.timeframe (1h / 4h / 1d).
             // It drives the as_of+timeframe execution gate and the 2× staleness window;
             // running a 4h or daily strategy on 1h made its closed-bar signals look stale.

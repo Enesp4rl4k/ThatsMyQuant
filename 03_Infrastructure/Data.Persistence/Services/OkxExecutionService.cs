@@ -22,7 +22,7 @@ namespace ThatsMyQuant.Infrastructure.Services;
 /// Uses OKX REST API v5 with HMAC-SHA256 + Base64 signature scheme.
 /// Symbol normalization: BTCUSDT → BTC-USDT (OKX uses hyphenated format).
 /// </summary>
-public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateProvider, IVenueTradeFeeProvider, IExchangePositionReader, IOrphanOrderSweeper, ICatastropheStopVenue, IDisposable
+public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateProvider, IVenueTradeFeeProvider, IExchangePositionReader, IOrphanOrderSweeper, ICatastropheStopVenue, IExchangeOrderResolver, IDisposable
 {
     private readonly ILogger<OkxExecutionService> _logger;
     private readonly IConfiguration _configuration;
@@ -358,6 +358,9 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
         var attempt = 0;
         var maxAttempts = (postOnlyAttempted ? _execOptions.PostOnlyRejectRetries : 0) + 1;
         var currentEdgeBps = _execOptions.MakerEdgeBps;
+        // From the first POST until a definitive answer the order may exist on the venue.
+        VenueOrderTracking.SetOpen(signal, true);
+        VenueOrderTracking.AddClientId(signal, clientOrderId);
         while (true)
         {
             var orderBody = isMarket
@@ -418,6 +421,8 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                 TrackHttpFailure(response);
                 var error = await response.Content.ReadAsStringAsync();
                 _logger.LogError("OKX execution failed: {Error}", error);
+                // 4xx = refused before matching; 5xx / timeout = the order may have been placed.
+                if ((int)response.StatusCode is >= 400 and < 500 and not 408) VenueOrderTracking.SetOpen(signal, false);
                 throw new InvalidOperationException($"OKX execution failed: {error}");
             }
 
@@ -470,6 +475,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
         using var doc = JsonDocument.Parse(responseJson);
         if (code != "0")
         {
+            if (!IsAmbiguousReject(responseJson)) VenueOrderTracking.SetOpen(signal, false);
             var msg = doc.RootElement.GetProperty("msg").GetString();
             // OKX batch API: each order result is in data[]. Even for a single order,
             // the real error is in data[0].sCode + data[0].sMsg — not the root msg.
@@ -548,6 +554,9 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
         var fillOutcome = FillPollOutcome.Live;
 
         decimal fillFeeSigned = 0m;
+        // False once every venue order behind this signal is certainly finished.
+        var orderMayBeOpen = true;
+        if (string.IsNullOrEmpty(ordId)) fillOutcome = FillPollOutcome.Unknown;
         if (!string.IsNullOrEmpty(ordId))
         {
             // 2026-05-11: same unit-fix as the timeout-wait below — pass orderSz (contracts)
@@ -558,6 +567,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
             fillStatus = initial.Status;
             fillFeeSigned = initial.FillFeeSigned;
             fillOutcome = initial.Outcome;
+            orderMayBeOpen = !IsFinished(initial);
         }
 
         // --- Limit-order timeout → Market fallback -----------------------------------
@@ -587,6 +597,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
             fillStatus = waited.Status;
             fillFeeSigned += waited.FillFeeSigned;
             fillOutcome = waited.Outcome;
+            orderMayBeOpen = !IsFinished(waited);
 
             if (fillStatus == TradeStatus.Pending
                 && remainingQty > 0m
@@ -600,6 +611,9 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                 // cancel fails ("order does not exist") and used to skip the market fallback.
                 var venueCancelled = fillOutcome == FillPollOutcome.Canceled;
                 var cancelled = venueCancelled || await TryCancelOrderAsync(okxSymbol, ordId);
+                // A refused / unanswered cancel leaves the order in an unknown state.
+                if (!cancelled) fillOutcome = FillPollOutcome.Unknown;
+                else if (_execOptions.CancelVerifyPollAttempts <= 0) orderMayBeOpen = false;
                 if (cancelled && !venueCancelled && _execOptions.CancelVerifyPollAttempts > 0)
                 {
                     // [2026-05-13 cancel-verify FSM] Cancel HTTP 200 ≠ cancel applied.
@@ -609,6 +623,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                     switch (verify.Outcome)
                     {
                         case CancelVerifyOutcome.Canceled:
+                            orderMayBeOpen = false;
                             // ✅ proceed to market fallback below.
                             // verify.FilledQty captures any partial that landed pre-cancel —
                             // adopt it so the remainder we send to market is accurate.
@@ -637,6 +652,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                             fillStatus = filledQty > 0m ? TradeStatus.Executed : TradeStatus.Pending;
                             fillOutcome = FillPollOutcome.Filled;
                             cancelled = false; // bypass market submit below
+                            // "partially_filled" also lands here, so the order is not proven finished.
                             break;
 
                         case CancelVerifyOutcome.StillLive:
@@ -646,6 +662,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                             // operator UI check will resolve. (Detailed alert already logged
                             // inside VerifyCancelAppliedAsync.)
                             cancelled = false; // bypass market submit below
+                            fillOutcome = FillPollOutcome.Unknown;
                             break;
                     }
                 }
@@ -701,6 +718,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                                 fillStatus = filledQty > 0m ? TradeStatus.Executed : TradeStatus.Pending;
                                 fillOutcome = FillPollOutcome.Unknown;
                                 mktQty = 0m;
+                                orderMayBeOpen = true;
                             }
                             else if (iocResult.FilledQty > 0m)
                             {
@@ -728,9 +746,9 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
 
                         if (mktQty <= 0m)
                         {
-                            // IOC fully covered the remainder — done.
+                            // IOC fully covered the remainder — done. (An unknown IOC stays unknown.)
                             fillStatus = filledQty > 0m ? TradeStatus.Executed : TradeStatus.Pending;
-                            fillOutcome = FillPollOutcome.Filled;
+                            if (fillOutcome != FillPollOutcome.Unknown) fillOutcome = FillPollOutcome.Filled;
                         }
                         else
                         {
@@ -740,6 +758,9 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                             fillStatus = mktResult.Status;
                             fillFeeSigned += mktResult.FillFeeSigned;
                             fillOutcome = mktResult.Outcome;
+                            // Live here = every attempt was definitively rejected: nothing is resting.
+                            orderMayBeOpen = mktResult.Outcome == FillPollOutcome.Unknown
+                                || (mktResult.Outcome == FillPollOutcome.Filled && mktResult.Status != TradeStatus.Executed);
                         }
                     }
                 }
@@ -751,6 +772,10 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                     ordId, okxSymbol);
             }
         }
+
+        VenueOrderTracking.SetOpen(signal, orderMayBeOpen);
+        if (orderMayBeOpen && fillOutcome == FillPollOutcome.Unknown && filledQty <= 0m)
+            fillStatus = TradeStatus.Unknown;
 
         // OKX fillFee: positive = fee paid (quote); negative = rebate (cash in).
         var feePaid = fillFeeSigned > 0m ? fillFeeSigned : 0m;
@@ -1067,6 +1092,81 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
         decimal FillFeeSigned,
         FillPollOutcome Outcome);
 
+    private static bool IsFinished(FillPollResult r) =>
+        r.Outcome == FillPollOutcome.Canceled
+        || (r.Outcome == FillPollOutcome.Filled && r.Status == TradeStatus.Executed);
+
+    /// <summary>OKX codes that mean "the request may or may not have been executed".</summary>
+    private static bool IsAmbiguousReject(string json) =>
+        json.Contains("\"50004\"", StringComparison.Ordinal) || json.Contains("\"50026\"", StringComparison.Ordinal);
+
+    public async Task<VenueOrderReport> QueryOrderAsync(string symbol, string clientOrderId, CancellationToken cancellationToken = default)
+    {
+        var unknown = new VenueOrderReport(VenueOrderState.Unknown, 0m);
+        try
+        {
+            var instId = ResolveOkxInstrumentId(symbol);
+            var (_, response) = await SendSignedAsync(HttpMethod.Get,
+                $"/api/v5/trade/order?instId={instId}&clOrdId={clientOrderId}", string.Empty, cancellationToken).ConfigureAwait(false);
+            using var doc = response;
+            if (doc is null) return unknown;
+            var code = doc.RootElement.GetProperty("code").GetString();
+            if (code == "51603") return new VenueOrderReport(VenueOrderState.NotFound, 0m);
+            if (code != "0") return unknown;
+            var data = doc.RootElement.GetProperty("data");
+            if (data.GetArrayLength() == 0) return unknown;
+
+            var order = data[0];
+            var filled = FilledContracts(order);
+            if (IsSwapMode && filled > 0m)
+            {
+                var spec = await GetContractSpecAsync(instId, cancellationToken).ConfigureAwait(false);
+                if (spec.CtVal > 0m) filled *= spec.CtVal;
+            }
+            var state = order.GetProperty("state").GetString() switch
+            {
+                "filled" or "canceled" or "mmp_canceled" => VenueOrderState.Closed,
+                "live" or "partially_filled" => VenueOrderState.Open,
+                _ => VenueOrderState.Unknown
+            };
+            return new VenueOrderReport(state, filled);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "OKX: order query failed for clOrdId={ClOrdId}.", clientOrderId);
+            return unknown;
+        }
+    }
+
+    public async Task<bool> CancelOrderByClientIdAsync(string symbol, string clientOrderId, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var body = JsonSerializer.Serialize(new { instId = ResolveOkxInstrumentId(symbol), clOrdId = clientOrderId });
+            var (ok, response) = await SendSignedAsync(HttpMethod.Post, "/api/v5/trade/cancel-order", body, cancellationToken).ConfigureAwait(false);
+            using var doc = response;
+            if (ok) return true;
+            if (doc is null) return false;
+            // 51400/51401/51402: already filled, cancelled or does not exist.
+            return doc.RootElement.TryGetProperty("data", out var d) && d.GetArrayLength() > 0
+                && d[0].TryGetProperty("sCode", out var sc) && sc.GetString() is "51400" or "51401" or "51402";
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "OKX: cancel by clOrdId={ClOrdId} failed.", clientOrderId);
+            return false;
+        }
+    }
+
+    /// <summary>accFillSz is the cumulative fill; fillSz is only the last trade of the order.</summary>
+    private static decimal FilledContracts(JsonElement order)
+    {
+        var accumulated = ParseDecimal(order, "accFillSz");
+        return accumulated > 0m ? accumulated : ParseDecimal(order, "fillSz");
+    }
+
     /// <summary>
     /// Polls OKX GET /api/v5/trade/order for fill status. Max 3 attempts with 500ms delay.
     /// Outcome semantics:
@@ -1120,7 +1220,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                 }
 
                 var order = data[0];
-                var fillSz = ParseDecimal(order, "fillSz");
+                var fillSz = FilledContracts(order);
                 var fillFeeSigned = ParseDecimal(order, "fillFee");
                 var state  = order.TryGetProperty("state", out var stateEl) ? stateEl.GetString() : "live";
 
@@ -1424,6 +1524,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
             req.Headers.Add("OK-ACCESS-PASSPHRASE", Passphrase);
             if (IsDemoMode) req.Headers.Add("x-simulated-trading", "1");
 
+            VenueOrderTracking.AddClientId(original, iocClientId);
             var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
@@ -1439,6 +1540,9 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.GetProperty("code").GetString() != "0")
             {
+                if (IsAmbiguousReject(json))
+                    return new FillPollResult(0m, qty, TradeStatus.Pending, 0m, FillPollOutcome.Unknown);
+                VenueOrderTracking.RemoveClientId(original, iocClientId);
                 // Explicit OKX rejection — order definitely NOT placed. Caller proceeds to MARKET.
                 _logger.LogWarning("OKX IOC fallback rejected: body={Body} — caller will fall through to MARKET.", json);
                 return new FillPollResult(0m, qty, TradeStatus.Pending, 0m, FillPollOutcome.Live);
@@ -1569,6 +1673,7 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
             req.Headers.Add("OK-ACCESS-PASSPHRASE", Passphrase);
             if (IsDemoMode) req.Headers.Add("x-simulated-trading", "1");
 
+            VenueOrderTracking.AddClientId(original, fallbackClientId);
             var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
@@ -1598,6 +1703,9 @@ public sealed class OkxExecutionService : IExchangeService, IExchangeOrderStateP
                     }
                 }
                 catch { }
+                if (IsAmbiguousReject(json))
+                    return new FillPollResult(0m, remainingQty, TradeStatus.Pending, 0m, FillPollOutcome.Unknown);
+                VenueOrderTracking.RemoveClientId(original, fallbackClientId);
                 _logger.LogError("OKX market fallback rejected (attempt {Attempt}): {Msg} | {Detail} | body={Body}",
                     attemptNumber, rootMsg, detail, json);
                 // Fallback REJECTED — order definitely not placed. Outcome=Live signals the

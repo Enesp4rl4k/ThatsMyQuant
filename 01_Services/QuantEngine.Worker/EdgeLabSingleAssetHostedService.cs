@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using ThatsMyQuant.Application.Diagnostics;
 using ThatsMyQuant.Application.Strategy.EdgeLab;
 using ThatsMyQuant.Contracts.Enums;
+using ThatsMyQuant.Contracts.Helpers;
 using ThatsMyQuant.Contracts.Interfaces;
 using ThatsMyQuant.Contracts.Models;
 
@@ -151,8 +152,11 @@ public sealed class EdgeLabSingleAssetHostedService : BackgroundService
         catch (OperationCanceledException) { }
     }
 
-    private async Task TickAsync(CancellationToken ct)
+    internal async Task TickAsync(CancellationToken ct)
     {
+        // Before reading the signal: unknown orders must be settled even without a new bar.
+        await ReconcilePendingOrdersAsync(ct).ConfigureAwait(false);
+
         var now = DateTimeOffset.UtcNow;
         var result = EdgeLabSingleAssetReader.Read(
             _options.InputDir, _strategy, now, _timeframe);
@@ -240,8 +244,58 @@ public sealed class EdgeLabSingleAssetHostedService : BackgroundService
         // Only mark the bar applied when the cycle actually ran. Transient skips (basis not
         // yet seeded at boot, basis drift, missing mark) must retry on the next poll instead
         // of silently dropping the signal until the next bar.
+        var guard = _serviceProvider.GetService<EdgeLabOrderGuard>();
+        using var symbolLock = guard is null ? null : await guard.LockAsync(result.Symbol!, ct).ConfigureAwait(false);
         if (await ApplyCycleAsync(doc, result.Symbol!, result.TargetWeight, ct).ConfigureAwait(false))
             _lastAppliedAsOfBar = asOfBar;
+    }
+
+    private async Task ReconcilePendingOrdersAsync(CancellationToken ct)
+    {
+        var guard = _serviceProvider.GetService<EdgeLabOrderGuard>();
+        var book = _serviceProvider.GetService<EdgeLabLivePositionBook>();
+        if (guard is null || book is null) return;
+
+        foreach (var pending in guard.PendingFor(_strategy))
+        {
+            using var symbolLock = await guard.LockAsync(pending.Symbol, ct).ConfigureAwait(false);
+            using var scope = _serviceProvider.CreateScope();
+            var outcome = await guard.ReconcileAsync(
+                pending,
+                scope.ServiceProvider.GetRequiredService<IExchangeService>() as IExchangeOrderResolver,
+                scope.ServiceProvider.GetRequiredService<IExchangePositionReader>(),
+                book, ct).ConfigureAwait(false);
+
+            if (outcome == PendingResolution.StillUnknown)
+                await AlertHaltAsync(guard, $"pending:{pending.ClientOrderId}", pending.Symbol,
+                    $"Order {pending.ClientOrderId} is still UNKNOWN; no new entries on {pending.Symbol}.", ct).ConfigureAwait(false);
+            else
+                _logger.LogWarning(
+                    "EdgeLabSingleAsset[{Strategy}] {Sym}: unknown order {ClOrdId} settled ({Outcome}); book share is now {Share}.",
+                    _strategy, pending.Symbol, pending.ClientOrderId, outcome, book.Get(_strategy, pending.Symbol));
+        }
+    }
+
+    /// <summary>Makes a halt visible: log, operator alert (hourly per key) and signal diagnostics.</summary>
+    private async Task AlertHaltAsync(EdgeLabOrderGuard guard, string key, string symbol, string message, CancellationToken ct)
+    {
+        if (!guard.ShouldAlert(key)) return;
+        _logger.LogError("ENTRIES_HALTED EdgeLabSingleAsset[{Strategy}] {Sym}: {Message}", _strategy, symbol, message);
+        _diagnostics?.Publish(new SignalDiagnosticSnapshot(
+            UtcTimestamp: DateTime.UtcNow, Tier: "EdgeLab:single_asset", StrategyTag: _strategy, Key: symbol,
+            CurrentValue: 0m, EntryThreshold: 0m, ExitThreshold: null, StopThreshold: null,
+            DistanceToTriggerPct: 0m, Decision: SignalDecision.SkippedByRunner,
+            SkipOrSuppressReason: "ENTRIES_HALTED: " + message, RegimeContext: null,
+            HasOpenPosition: true, EstimatedNotionalIfFired: 0m));
+        if (_alerts is null) return;
+        try
+        {
+            await _alerts.PublishAsync("warning", $"EdgeLab[{_strategy}]", $"Entries halted — {symbol}", message, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "EdgeLabSingleAsset: halt alert publish failed");
+        }
     }
 
     /// <summary>
@@ -355,6 +409,8 @@ public sealed class EdgeLabSingleAssetHostedService : BackgroundService
 
         // Step 3 — current notional
         var currentNotional = 0m;
+        var exchangeQtyNow = 0m;
+        var driftNow = 0m;
         if (mode == HybridMode.DryRun)
         {
             foreach (var (sym, pos) in _syntheticPortfolio.GetState().Positions)
@@ -397,6 +453,8 @@ public sealed class EdgeLabSingleAssetHostedService : BackgroundService
             {
                 currentNotional = exchangeQty * mark;
             }
+            exchangeQtyNow = exchangeQty;
+            if (book is not null) driftNow = EdgeLabOrderGuard.Drift(book, symbol, exchangeQty);
         }
 
         // Step 4 — target notional (signal weight × strategy weight × kill-switch mult × basis × leverage).
@@ -422,6 +480,40 @@ public sealed class EdgeLabSingleAssetHostedService : BackgroundService
             targetNotional = stopBlock.Apply(symbol, targetNotional, out var stopBlocked);
             if (stopBlocked)
                 _logger.LogInformation("EdgeLabSingleAsset[{Strategy}] {Sym}: re-entry blocked after a catastrophe stop (target held at 0).", _strategy, symbol);
+        }
+        // Unknown order or unowned quantity on the symbol: add no risk.
+        var guard = mode == HybridMode.Live ? _serviceProvider.GetService<EdgeLabOrderGuard>() : null;
+        var entriesHalted = false;
+        if (guard is not null)
+        {
+            var pendings = guard.PendingOn(symbol);
+            var ownPending = pendings.Any(p => string.Equals(p.Strategy, _strategy, StringComparison.OrdinalIgnoreCase));
+            var ownReducingUnknown = pendings.Any(p =>
+                string.Equals(p.Strategy, _strategy, StringComparison.OrdinalIgnoreCase)
+                && p.Direction != Math.Sign(currentNotional));
+            var unowned = Math.Abs(driftNow) * mark >= _options.MinDeltaUsd
+                && Math.Abs(driftNow) > Math.Abs(exchangeQtyNow) * 0.01m;
+            if (unowned)
+                await AlertHaltAsync(guard, $"drift:{symbol}", symbol,
+                    $"{driftNow} {symbol} on the exchange belongs to no strategy (position {exchangeQtyNow}). Close it by hand or reconcile the book.", ct).ConfigureAwait(false);
+
+            entriesHalted = guard.IsCorrupt || unowned || pendings.Count > 0;
+            if (entriesHalted)
+            {
+                // Own unknown order: a reduction is still allowed after an unknown ENTRY (exits must not
+                // be trapped), but not after an unknown reduction (it could be sent twice).
+                var allowed = ownPending && ownReducingUnknown
+                    ? currentNotional
+                    : EdgeLabOrderGuard.ReduceOnlyTarget(currentNotional, targetNotional);
+                if (allowed != targetNotional && Math.Abs(allowed - currentNotional) < _options.MinDeltaUsd
+                    && Math.Abs(targetNotional - currentNotional) >= _options.MinDeltaUsd)
+                {
+                    _logger.LogDebug("EdgeLabSingleAsset[{Strategy}] {Sym}: order held back (pending={Pending}, drift={Drift}); will retry.",
+                        _strategy, symbol, pendings.Count, driftNow);
+                    return false;
+                }
+                targetNotional = allowed;
+            }
         }
         var deltaNotional = targetNotional - currentNotional;
 
@@ -707,10 +799,48 @@ public sealed class EdgeLabSingleAssetHostedService : BackgroundService
                     Basis: basis));
             }
 
+            if (entriesHalted) signal.Metadata["ReduceOnly"] = "true";
+
+            // Recorded before the submit, so a crash or timeout leaves a trace to settle.
+            EdgeLabPendingOrder? pendingOrder = null;
+            if (guard is not null)
+            {
+                pendingOrder = new EdgeLabPendingOrder
+                {
+                    ClientOrderId = ExecutionOrderIdentity.EnsureClientOrderId(signal),
+                    Strategy = _strategy,
+                    Symbol = symbol,
+                    Direction = side == TradeSide.Buy ? 1 : -1,
+                    RequestedQty = qty,
+                    ExchangeQtyBefore = exchangeQtyNow,
+                    DriftBefore = driftNow,
+                    CreatedUtc = guard.UtcNow,
+                };
+                guard.Put(pendingOrder);
+            }
+
             var submitResult = await SubmitAsync(exchange, signal, mode).ConfigureAwait(false);
             orderResult = (submitResult.Symbol, submitResult.Ok, submitResult.Err, true);
             if (mode == HybridMode.Live && submitResult.FilledSignedQty != 0m)
                 _serviceProvider.GetService<EdgeLabLivePositionBook>()?.ApplyFill(_strategy, symbol, submitResult.FilledSignedQty);
+
+            if (guard is not null && pendingOrder is not null)
+            {
+                if (!VenueOrderTracking.IsOpen(signal))
+                {
+                    guard.Remove(pendingOrder.ClientOrderId);
+                }
+                else
+                {
+                    guard.Put(pendingOrder with
+                    {
+                        AppliedQty = Math.Abs(submitResult.FilledSignedQty),
+                        VenueClientIds = VenueOrderTracking.ClientIds(signal).ToArray(),
+                    });
+                    await AlertHaltAsync(guard, $"pending:{pendingOrder.ClientOrderId}", symbol,
+                        $"Outcome of {side} {qty:F6} (order {pendingOrder.ClientOrderId}) is UNKNOWN; no new entries on {symbol} until it is settled.", ct).ConfigureAwait(false);
+                }
+            }
         }
 
         // Step 6 — reconciliation entry every cycle (period PnL on held positions matters)
